@@ -9,12 +9,17 @@ PDF → text extraction (pypdf) → sentence scoring → bullets + summary
 
 ## Features
 
-- Extracts selectable text from PDFs (scanned/image PDFs are reported
-  clearly — OCR is not included)
-- Key points are **extractive**: every bullet is a verbatim sentence from
-  the document, so the output cannot invent claims the source doesn't make
+- Two extraction engines: **PyMuPDF** (optional — reading-order aware,
+  two-column detection, OCR) with automatic **pypdf** fallback
+- Text cleanup: Unicode normalization (ligatures, smart quotes, nbsp),
+  hyphenation repair, header/footer and page-number removal
+- Key points are **extractive**: every bullet is built from verbatim
+  source sentences — citation markers and filler are stripped, but no
+  claim is ever invented
 - Consistent output format: bulleted key points first, then a summary section
 - Per-page reporting: pages with no extractable text are called out
+- Optional **OCR** for scanned PDFs via Tesseract (graceful degradation
+  with install instructions when unavailable)
 - Download results as Markdown
 
 ## Run locally
@@ -40,14 +45,32 @@ Built for [Streamlit Community Cloud](https://share.streamlit.io):
 > `websearch/document/` is framework-agnostic if you want to wrap it in
 > FastAPI later.
 
+## Optional: better extraction + OCR
+
+The app works fully offline with just `requirements.txt`. For layout-aware
+extraction (two-column reading order) and OCR of scanned pages:
+
+```powershell
+pip install -r requirements-ocr.txt
+# OCR also needs the Tesseract binary:
+#   Windows: https://github.com/UB-Mannheim/tesseract/wiki
+#   macOS:   brew install tesseract
+#   Linux:   apt install tesseract-ocr
+```
+
+Without these, scanned pages are still reported clearly and the app never
+crashes.
+
 ## How it works
 
 | Module | Purpose |
 |---|---|
-| `websearch/document/pdf.py` | pypdf text extraction, per-page text detection, encrypted/invalid PDF errors |
-| `websearch/document/keypoints.py` | Sentence segmentation, salience scoring (term frequency × position × concreteness), near-duplicate filtering, bullet trimming |
+| `websearch/document/pdf.py` | Text extraction: PyMuPDF block-sorted reading order (optional) → pypdf fallback; per-page text detection; optional Tesseract OCR; encrypted/invalid PDF errors |
+| `websearch/document/cleanup.py` | NFKC normalization, hyphenation repair, line joining, repeated header/footer + page-number removal |
+| `websearch/document/keypoints.py` | Sentence scoring (term salience × position × concreteness), dedup, noise stripping, clause-boundary trimming, bullet formatting |
 | `websearch/document/pipeline.py` | `analyze_pdf(bytes)` → `PdfAnalysis` (key points, summary, formatted output, warnings) |
-| `websearch/text/summarizer.py` | Extractive sentence summarizer (term-weight × position scoring) |
+| `websearch/text/text_utils.py` | Shared sentence splitter, content words, Jaccard similarity, dedup |
+| `websearch/text/summarizer.py` | Extractive sentence summarizer with near-duplicate removal |
 | `websearch/text/tokenizer.py` | Unicode-aware tokenizer + stopword list |
 | `app.py` | Streamlit UI |
 
@@ -79,7 +102,11 @@ end-to-end pipeline.
 
 ## Limitations
 
-- **Scanned PDFs / image-only pages yield no text** — reported as a clear
-  error or per-page warning. OCR (e.g. `pytesseract`) would be needed.
+- **Scanned PDFs need OCR** — install `requirements-ocr.txt` + the
+  Tesseract binary; OCR'd text is flagged as lower confidence.
+- Header/footer detection is heuristic (line-position + repetition);
+  unusual layouts may occasionally lose a genuine repeated line.
+- Two-column detection uses a simple gutter heuristic — complex layouts
+  (3+ columns, sidebars, floating figures) may interleave.
 - Extractive summaries can be choppy on unusual writing styles.
 - Very large PDFs may be slow; text extraction is the bottleneck.

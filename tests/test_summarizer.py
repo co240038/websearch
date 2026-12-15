@@ -62,3 +62,15 @@ def test_summarize_word_budget():
     )
     summary = summarize(long_text, n_sentences=5, max_words=40)
     assert len(summary.split()) <= 45  # small tolerance for edge cases
+
+
+def test_summarize_dedupes_repeated_content():
+    """A paragraph repeated 3x must appear once in the summary."""
+    para = (
+        "Photosynthesis converts sunlight into chemical energy in plants. "
+        "It takes place in chloroplasts using carbon dioxide and water."
+    )
+    text = " ".join([para] * 3)
+    summary = summarize(text, n_sentences=3)
+    assert summary.lower().count("photosynthesis") == 1
+    assert summary.lower().count("chloroplasts") <= 1

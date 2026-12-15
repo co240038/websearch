@@ -1,4 +1,16 @@
-"""PDF text extraction via pypdf (pure Python — deploy-friendly)."""
+"""PDF text extraction.
+
+Two extraction paths:
+
+1. **PyMuPDF (optional, preferred)** — `page.get_text("blocks")` gives
+   positioned blocks, which we sort into reading order with simple
+   two-column detection. Also enables OCR fallback for textless pages.
+2. **pypdf (always available)** — plain per-page `extract_text()`.
+
+OCR (also optional): pages with no text layer are rendered to an image
+and passed through Tesseract via pytesseract. If either piece is missing
+the page is simply reported as textless — never a crash.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +21,19 @@ from dataclasses import dataclass, field
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
+try:
+    import pymupdf as fitz  # PyMuPDF >= 1.24
+except ImportError:  # pragma: no cover - depends on optional install
+    try:
+        import fitz  # older PyMuPDF import name
+    except ImportError:
+        fitz = None  # type: ignore[assignment]
+
+try:
+    import pytesseract
+except ImportError:  # pragma: no cover
+    pytesseract = None  # type: ignore[assignment]
+
 
 class PdfExtractionError(Exception):
     """Raised when a PDF cannot be read at all."""
@@ -16,10 +41,13 @@ class PdfExtractionError(Exception):
 
 @dataclass
 class PdfExtraction:
-    text: str                      # all pages joined with form feeds
+    text: str                      # all pages joined (raw, pre-cleanup)
+    page_texts: list[str]          # per-page raw text, index 0 = page 1
     page_count: int
     pages_with_text: list[int]     # 1-based page numbers
     pages_without_text: list[int]  # 1-based page numbers
+    ocr_pages: list[int] = field(default_factory=list)  # 1-based
+    extractor: str = "pypdf"
     warnings: list[str] = field(default_factory=list)
 
     @property
@@ -31,13 +59,169 @@ def _page_has_text(raw: str | None) -> bool:
     return bool(raw and re.search(r"\w", raw))
 
 
-def extract_pdf_text(data: bytes) -> PdfExtraction:
-    """Extract selectable text from PDF bytes.
+# ---------------------------------------------------------------- fitz path
 
-    Raises PdfExtractionError for non-PDFs, unreadable files, and
-    password-protected PDFs we cannot open. Pages that yield no text are
-    reported in pages_without_text rather than failing the whole file.
+_COLUMN_MARGIN_PT = 10.0
+_WIDE_BLOCK_RATIO = 0.55
+
+
+def _fitz_page_text(page) -> str:
+    """Extract page text in reading order, handling two-column layouts.
+
+    Blocks wider than ~55% of the page (headers, footers, spanning
+    sections) are emitted first in vertical order; remaining blocks are
+    split into left/right columns by x-center when a clean gutter exists.
     """
+    blocks = [b for b in page.get_text("blocks") if b[4].strip()]
+    if not blocks:
+        return ""
+
+    page_w = page.rect.width
+    wide = [b for b in blocks if (b[2] - b[0]) > page_w * _WIDE_BLOCK_RATIO]
+    narrow = [b for b in blocks if (b[2] - b[0]) <= page_w * _WIDE_BLOCK_RATIO]
+
+    parts: list[str] = []
+    if wide:
+        parts += [b[4].strip() for b in sorted(wide, key=lambda b: (b[1], b[0]))]
+
+    if len(narrow) >= 4:
+        mid = page_w / 2
+        left = [b for b in narrow if (b[0] + b[2]) / 2 < mid]
+        right = [b for b in narrow if (b[0] + b[2]) / 2 >= mid]
+        # clean gutter: nothing from the left column reaches into the right
+        if (
+            left and right
+            and max(b[2] for b in left) < min(b[0] for b in right) - _COLUMN_MARGIN_PT
+        ):
+            parts += [
+                b[4].strip()
+                for b in sorted(left, key=lambda b: (b[1], b[0]))
+            ]
+            parts += [
+                b[4].strip()
+                for b in sorted(right, key=lambda b: (b[1], b[0]))
+            ]
+            return "\n".join(parts)
+
+    # single column (or ambiguous): sort blocks top-to-bottom, left-to-right
+    parts += [b[4].strip() for b in sorted(narrow, key=lambda b: (b[1], b[0]))]
+    return "\n".join(parts)
+
+
+def _ocr_page(fitz_page) -> tuple[str | None, str | None]:
+    """Render a page and OCR it. Returns (text, error_message)."""
+    if fitz is None or pytesseract is None:
+        return None, "ocr-unavailable"
+    try:
+        from PIL import Image
+
+        pix = fitz_page.get_pixmap(dpi=200)
+        img = Image.open(io.BytesIO(pix.tobytes("png")))
+        return pytesseract.image_to_string(img).strip(), None
+    except Exception as e:
+        name = type(e).__name__
+        if "TesseractNotFound" in name or "tesseract" in str(e).lower():
+            return None, "tesseract-missing"
+        return None, f"{name}: {e}"
+
+
+def _extract_with_fitz(data: bytes) -> PdfExtraction | None:
+    """Try the PyMuPDF path. Returns None if fitz can't handle the file."""
+    if fitz is None:
+        return None
+    try:
+        doc = fitz.open(stream=data, filetype="pdf")
+    except Exception:
+        return None
+
+    if doc.needs_pass:
+        if doc.authenticate("") == 0:
+            doc.close()
+            raise PdfExtractionError(
+                "This PDF is password-protected and cannot be opened."
+            )
+
+    page_texts: list[str] = []
+    ocr_pages: list[int] = []
+    warnings: list[str] = []
+    ocr_warned: set[str] = set()  # dedupe repeated OCR warnings
+    ocr_attempted = False
+
+    for i, page in enumerate(doc, start=1):
+        text = _fitz_page_text(page)
+        if not _page_has_text(text):
+            ocr_attempted = True
+            ocr_text, ocr_err = _ocr_page(page)
+            if ocr_text:
+                text = ocr_text
+                ocr_pages.append(i)
+            elif ocr_err == "tesseract-missing":
+                if "tesseract-missing" not in ocr_warned:
+                    ocr_warned.add("tesseract-missing")
+                    warnings.append(
+                        "Tesseract OCR is not installed — pages without a "
+                        "text layer cannot be read. Install Tesseract "
+                        "(UB-Mannheim installer on Windows) to enable OCR."
+                    )
+            elif ocr_err == "ocr-unavailable":
+                if "ocr-unavailable" not in ocr_warned:
+                    ocr_warned.add("ocr-unavailable")
+                    warnings.append(
+                        "OCR unavailable: install pytesseract to recover "
+                        "text from scanned pages."
+                    )
+            elif ocr_err:
+                if ocr_err not in ocr_warned:
+                    ocr_warned.add(ocr_err)
+                    warnings.append(f"Page {i}: OCR failed ({ocr_err})")
+        page_texts.append(text)
+
+    doc.close()
+
+    with_text = [i for i, t in enumerate(page_texts, 1) if _page_has_text(t)]
+    without = [i for i in range(1, len(page_texts) + 1) if i not in with_text]
+
+    if not with_text:
+        detail = ""
+        if "tesseract-missing" in ocr_warned:
+            detail = (
+                " Tesseract OCR is not installed — install it "
+                "(UB-Mannheim installer on Windows) to read scanned pages."
+            )
+        elif "ocr-unavailable" in ocr_warned:
+            detail = " Install pytesseract to enable OCR for scanned pages."
+        raise PdfExtractionError(
+            "No extractable text found. This PDF appears to contain only "
+            "images or scanned pages — OCR would be required." + detail
+        )
+
+    if ocr_pages:
+        warnings.append(
+            f"Pages {', '.join(map(str, ocr_pages))} had no text layer and "
+            "were recovered via OCR — treat that text as lower confidence."
+        )
+    if without:
+        warnings.append(
+            f"{len(without)} of {len(page_texts)} page(s) had no extractable "
+            f"text (pages {', '.join(map(str, without[:10]))}"
+            f"{'…' if len(without) > 10 else ''})."
+        )
+
+    return PdfExtraction(
+        text="\n".join(page_texts),
+        page_texts=page_texts,
+        page_count=len(page_texts),
+        pages_with_text=with_text,
+        pages_without_text=without,
+        ocr_pages=ocr_pages,
+        extractor="pymupdf",
+        warnings=warnings,
+    )
+
+
+# ---------------------------------------------------------------- pypdf path
+
+def _extract_with_pypdf(data: bytes) -> PdfExtraction:
     try:
         reader = PdfReader(io.BytesIO(data))
     except PdfReadError as e:
@@ -46,7 +230,6 @@ def extract_pdf_text(data: bytes) -> PdfExtraction:
         raise PdfExtractionError(f"Unexpected error reading PDF: {e}") from e
 
     if reader.is_encrypted:
-        # Try the empty password — many "encrypted" PDFs open with it.
         try:
             result = reader.decrypt("")
         except Exception:
@@ -60,43 +243,60 @@ def extract_pdf_text(data: bytes) -> PdfExtraction:
     if page_count == 0:
         raise PdfExtractionError("PDF contains no pages.")
 
-    texts: list[str] = []
-    with_text: list[int] = []
-    without_text: list[int] = []
+    page_texts: list[str] = []
     warnings: list[str] = []
-
     for i, page in enumerate(reader.pages, start=1):
         try:
             raw = page.extract_text() or ""
         except Exception as e:
             warnings.append(f"Page {i}: text extraction failed ({e})")
             raw = ""
-        texts.append(raw)
-        if _page_has_text(raw):
-            with_text.append(i)
-        else:
-            without_text.append(i)
+        page_texts.append(raw)
 
-    extraction = PdfExtraction(
-        text="\n".join(texts),
+    with_text = [i for i, t in enumerate(page_texts, 1) if _page_has_text(t)]
+    without = [i for i in range(1, page_count + 1) if i not in with_text]
+
+    if not with_text:
+        raise PdfExtractionError(
+            "No extractable text found. This PDF is likely a scanned "
+            "document or contains only images — OCR would be required. "
+            "Install pymupdf + pytesseract and the Tesseract binary to "
+            "enable OCR for scanned pages."
+        )
+
+    if without:
+        warnings.append(
+            f"{len(without)} of {page_count} page(s) had no extractable "
+            f"text (pages {', '.join(map(str, without[:10]))}"
+            f"{'…' if len(without) > 10 else ''}) — likely images or "
+            "scanned pages."
+        )
+        if fitz is None:
+            warnings.append(
+                "OCR unavailable: install pymupdf to enable text "
+                "recovery for scanned pages."
+            )
+
+    return PdfExtraction(
+        text="\n".join(page_texts),
+        page_texts=page_texts,
         page_count=page_count,
         pages_with_text=with_text,
-        pages_without_text=without_text,
+        pages_without_text=without,
+        extractor="pypdf",
         warnings=warnings,
     )
 
-    if not extraction.has_text:
-        raise PdfExtractionError(
-            "No extractable text found. This PDF is likely a scanned "
-            "document or contains only images — OCR would be required."
-        )
 
-    if without_text:
-        extraction.warnings.append(
-            f"{len(without_text)} of {page_count} page(s) had no extractable "
-            f"text (pages {', '.join(map(str, without_text[:10]))}"
-            f"{'…' if len(without_text) > 10 else ''}) — likely images or "
-            "scanned pages."
-        )
-
-    return extraction
+def extract_pdf_text(data: bytes) -> PdfExtraction:
+    """Extract text from PDF bytes. Prefers PyMuPDF, falls back to pypdf."""
+    if fitz is not None:
+        try:
+            result = _extract_with_fitz(data)
+            if result is not None:
+                return result
+        except PdfExtractionError:
+            raise
+        except Exception:
+            pass  # fall through to pypdf
+    return _extract_with_pypdf(data)

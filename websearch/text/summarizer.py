@@ -2,68 +2,36 @@
 
 No ML, no external API — classic extractive approach:
 
-1. Split content into sentences.
+1. Split content into sentences (shared splitter in text_utils).
 2. Score each sentence by the summed frequency of its non-stopword terms
    (terms frequent in the document are assumed topically important),
    normalized by sentence length to avoid bias toward long sentences.
 3. Add a position bonus: ledes (opening sentences) tend to summarize well.
-4. Return the top-K sentences in their ORIGINAL order (not score order),
-   so the summary reads coherently.
+4. Drop near-duplicate sentences (shared Jaccard dedup), then return the
+   top-K in their ORIGINAL order so the summary reads coherently.
 
 Limitations: extractive summaries can be choppy and miss nuance; they work
-best on well-structured articles. This is a feature, not a bug — it keeps
-the project dependency-free and explainable.
+best on well-structured articles.
 """
 
 from __future__ import annotations
 
-import re
-from collections import Counter
-
+from ..text.text_utils import (
+    content_words,
+    dedup_by_similarity,
+    split_sentences,
+    term_weights,
+)
 from .tokenizer import STOPWORDS, TOKEN_RE
 
-SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\"'“])")
+# Backwards-compatible alias: tests and older callers use _sentences.
+_sentences = split_sentences
 
 
-def _sentences(text: str) -> list[str]:
-    # normalize newlines to spaces first — extracted content uses \n as
-    # block separators, not sentence boundaries
-    flat = re.sub(r"\s+", " ", text).strip()
-    if not flat:
-        return []
-    parts = SENTENCE_SPLIT.split(flat)
-    # merge tiny fragments (e.g. "U.S." splits) back if < 4 words
-    merged: list[str] = []
-    for p in parts:
-        p = p.strip()
-        if not p:
-            continue
-        if merged and len(p.split()) < 4 and not p.endswith((".", "!", "?")):
-            merged[-1] += " " + p
-        else:
-            merged.append(p)
-    return [s for s in merged if len(s.split()) >= 3]
-
-
-def summarize(text: str, n_sentences: int = 3, max_words: int = 80) -> str:
-    """Return an extractive summary of `text`."""
-    sentences = _sentences(text)
-    if not sentences:
-        return ""
-    if len(sentences) <= n_sentences:
-        return " ".join(sentences)[: max_words * 8]
-
-    # document term frequencies (salience signal)
-    words = [w.lower() for w in TOKEN_RE.findall(text)]
-    content_words = [w for w in words if w not in STOPWORDS and len(w) > 2]
-    if not content_words:
-        return " ".join(sentences[:n_sentences])
-    df = Counter(content_words)
-    # normalize: how distinctive is each term in this doc?
-    max_tf = max(df.values())
-    term_weight = {t: c / max_tf for t, c in df.items()}
-
+def _score_sentences(sentences: list[str]) -> list[tuple[float, int, str]]:
+    weights = term_weights(" ".join(sentences))
     scored = []
+    n = len(sentences)
     for i, sent in enumerate(sentences):
         sent_words = [
             w.lower() for w in TOKEN_RE.findall(sent)
@@ -71,17 +39,37 @@ def summarize(text: str, n_sentences: int = 3, max_words: int = 80) -> str:
         ]
         if not sent_words:
             continue
-        # mean term weight per content word — length-normalized
-        score = sum(term_weight.get(w, 0.0) for w in sent_words) / len(sent_words)
-        # position bonus: first ~20% of sentences get up to +0.15
-        pos_bonus = 0.15 * max(0.0, 1.0 - i / max(1, len(sentences) * 0.2))
+        score = sum(weights.get(w, 0.0) for w in sent_words) / len(sent_words)
+        pos_bonus = 0.15 * max(0.0, 1.0 - i / max(1, n * 0.2))
         scored.append((score + pos_bonus, i, sent))
+    return scored
 
+
+def summarize(
+    text: str,
+    n_sentences: int = 3,
+    max_words: int = 80,
+) -> str:
+    """Return an extractive summary of `text`."""
+    sentences = split_sentences(text)
+    if not sentences:
+        return ""
+    if len(sentences) <= n_sentences:
+        # still dedup: repeated source content must not repeat in output
+        unique = dedup_by_similarity(sentences, content_words)
+        return " ".join(unique)[: max_words * 8]
+
+    scored = _score_sentences(sentences)
     scored.sort(key=lambda x: x[0], reverse=True)
-    chosen = sorted(scored[:n_sentences], key=lambda x: x[1])  # original order
+
+    # Dedup near-duplicates among the top candidates (highest-scoring wins),
+    # allow backfill from lower-ranked distinct sentences, then present
+    # survivors in document order.
+    candidates = scored[: n_sentences * 3]
+    unique = dedup_by_similarity(candidates, lambda t: content_words(t[2]))
+    chosen = sorted(unique[:n_sentences], key=lambda x: x[1])
 
     summary = " ".join(s for _, _, s in chosen)
-    # enforce word budget by trimming whole sentences from the end
     while len(summary.split()) > max_words and len(chosen) > 1:
         chosen = chosen[:-1]
         summary = " ".join(s for _, _, s in chosen)

@@ -52,3 +52,60 @@ def test_analyze_text_format():
 def test_short_text_still_works():
     result = analyze_text("This is a short document. It has only two sentences.")
     assert result.key_points or result.summary
+
+
+ACADEMIC = (
+    "Transformer architectures have revolutionized natural language "
+    "processing since the introduction of the attention mechanism in "
+    "2017 [12]. However, the computational cost of training large "
+    "transformer models remains a significant barrier to entry for "
+    "researchers without access to industrial-scale compute clusters "
+    "(Smith et al., 2020). In addition, the quadratic complexity of "
+    "self-attention with respect to sequence length limits the models' "
+    "ability to process very long documents effectively. Recent work "
+    "on sparse attention mechanisms, such as those proposed by "
+    "Tay et al. in 2022, suggests promising directions for reducing "
+    "this complexity while maintaining performance on downstream tasks "
+    "like summarization and question answering. Figure 3 illustrates "
+    "the trade-off between model size and accuracy across benchmarks."
+)
+
+
+def test_academic_bullets_under_cap():
+    for p in extract_key_points(ACADEMIC, max_points=7):
+        assert len(p.split()) <= 26  # 25 + tolerance
+
+
+def test_academic_bullets_no_citations():
+    for p in extract_key_points(ACADEMIC, max_points=7):
+        assert "[12]" not in p
+        assert "Smith" not in p and "et al" not in p
+        assert "Figure 3" not in p
+
+
+def test_academic_bullets_clean_edges():
+    for p in extract_key_points(ACADEMIC, max_points=7):
+        assert p[0].isupper()
+        assert p[-1] in ".!?…"
+
+
+def test_leading_fillers_stripped():
+    doc = (
+        "However, the results demonstrate clear statistical significance "
+        "across all tested conditions and benchmarks. "
+        "In addition, researchers noted consistent improvements in every "
+        "single experimental configuration that was evaluated carefully."
+    )
+    points = extract_key_points(doc)
+    assert all(not p.startswith("However") for p in points)
+    assert all(not p.startswith("In addition") for p in points)
+
+
+def test_numeric_noise_skipped():
+    doc = (
+        "2020 2021 2022 2023 2024 2025 were the years covered. "
+        "The committee approved the new budget after lengthy debate "
+        "and careful consideration of all available evidence."
+    )
+    points = extract_key_points(doc)
+    assert all(not p.replace(" ", "").isdigit() for p in points)

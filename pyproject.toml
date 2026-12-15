@@ -13,6 +13,10 @@ dev = [
     "pytest>=8.0",
     "fpdf2>=2.7",
 ]
+ocr = [
+    "pymupdf>=1.24",
+    "pytesseract>=0.3.10",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

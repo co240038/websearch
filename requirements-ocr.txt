@@ -1,0 +1,13 @@
+# Optional: better layout handling (two-column reading order) + OCR for
+# scanned PDFs. The app works without these — it falls back to pypdf and
+# reports textless pages clearly.
+#
+#   pip install -r requirements-ocr.txt
+#
+# OCR additionally needs the Tesseract binary installed on the system:
+#   Windows: https://github.com/UB-Mannheim/tesseract/wiki
+#   macOS:   brew install tesseract
+#   Linux:   apt install tesseract-ocr
+
+pymupdf>=1.24
+pytesseract>=0.3.10

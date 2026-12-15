@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .cleanup import clean_pages
 from .keypoints import AnalysisResult, analyze_text
 from .pdf import PdfExtractionError, extract_pdf_text
 
@@ -42,9 +43,17 @@ def analyze_pdf(
     analysis.page_count = extraction.page_count
     analysis.pages_with_text = len(extraction.pages_with_text)
     analysis.pages_without_text = len(extraction.pages_without_text)
-    analysis.warnings = extraction.warnings
+    analysis.warnings = list(extraction.warnings)
+    if extraction.ocr_pages:
+        analysis.warnings.append(
+            f"OCR used on page(s) {', '.join(map(str, extraction.ocr_pages))} "
+            "— lower confidence."
+        )
 
-    result = analyze_text(extraction.text, max_points=max_points)
+    cleaned = clean_pages(extraction.page_texts)
+    analysis.warnings.extend(cleaned.warnings)
+
+    result = analyze_text(cleaned.text, max_points=max_points)
     analysis.key_points = result.key_points
     analysis.summary = result.summary
     analysis.formatted = result.formatted
