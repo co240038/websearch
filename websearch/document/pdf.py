@@ -15,6 +15,7 @@ the page is simply reported as textless — never a crash.
 from __future__ import annotations
 
 import io
+import os
 import re
 from dataclasses import dataclass, field
 
@@ -108,10 +109,49 @@ def _fitz_page_text(page) -> str:
     return "\n".join(parts)
 
 
+_TESSERACT_CANDIDATES = [
+    r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+    r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+    "/usr/bin/tesseract",
+    "/usr/local/bin/tesseract",
+    "/opt/homebrew/bin/tesseract",
+]
+_tesseract_ok: bool | None = None
+
+
+def _ensure_tesseract() -> bool:
+    """Locate the Tesseract binary: PATH first, then common install dirs."""
+    global _tesseract_ok
+    if _tesseract_ok is not None:
+        return _tesseract_ok
+    if pytesseract is None:
+        _tesseract_ok = False
+        return False
+    try:
+        pytesseract.get_tesseract_version()
+        _tesseract_ok = True
+        return True
+    except Exception:
+        pass
+    for cand in _TESSERACT_CANDIDATES:
+        if os.path.exists(cand):
+            pytesseract.pytesseract.tesseract_cmd = cand
+            try:
+                pytesseract.get_tesseract_version()
+                _tesseract_ok = True
+                return True
+            except Exception:
+                continue
+    _tesseract_ok = False
+    return False
+
+
 def _ocr_page(fitz_page) -> tuple[str | None, str | None]:
     """Render a page and OCR it. Returns (text, error_message)."""
     if fitz is None or pytesseract is None:
         return None, "ocr-unavailable"
+    if not _ensure_tesseract():
+        return None, "tesseract-missing"
     try:
         from PIL import Image
 

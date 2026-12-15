@@ -16,10 +16,9 @@ from websearch.document.pipeline import analyze_pdf
 
 def _tesseract_available() -> bool:
     try:
-        import pytesseract
+        from websearch.document.pdf import _ensure_tesseract
 
-        pytesseract.get_tesseract_version()
-        return True
+        return _ensure_tesseract()
     except Exception:
         return False
 
@@ -51,11 +50,18 @@ def _make_image_only_pdf(text: str = "Hello OCR world") -> bytes:
 
 
 def test_scanned_pdf_reports_no_text():
-    """An image-only PDF must produce a clear error, never a crash."""
+    """An image-only PDF: OCR recovers it when Tesseract exists, otherwise
+    a clear error — never a crash either way."""
     result = analyze_pdf(_make_image_only_pdf(), "scan.pdf")
-    assert not result.ok
-    assert result.error
-    assert "scanned" in result.error.lower() or "text" in result.error.lower()
+    if TESSERACT_AVAILABLE:
+        assert result.ok
+        assert result.pages_with_text == 1
+        assert any("ocr" in w.lower() for w in result.warnings)
+        assert "hello ocr world" in result.formatted.lower()
+    else:
+        assert not result.ok
+        assert result.error
+        assert "scanned" in result.error.lower() or "text" in result.error.lower()
 
 
 def test_mixed_pdf_warns_about_textless_page():
@@ -77,8 +83,14 @@ def test_mixed_pdf_warns_about_textless_page():
 
     ext = extract_pdf_text(out.getvalue())
     assert ext.page_count == 2
-    assert ext.pages_with_text == [1]
-    assert ext.pages_without_text == [2]
+    # page 2 has no text layer; with Tesseract it is OCR'd into
+    # pages_with_text, otherwise it stays in pages_without_text
+    if TESSERACT_AVAILABLE:
+        assert ext.pages_with_text == [1, 2]
+        assert ext.ocr_pages == [2]
+    else:
+        assert ext.pages_with_text == [1]
+        assert ext.pages_without_text == [2]
     assert ext.warnings  # something was reported about page 2
 
 
