@@ -65,48 +65,173 @@ def _page_has_text(raw: str | None) -> bool:
 _COLUMN_MARGIN_PT = 10.0
 _WIDE_BLOCK_RATIO = 0.55
 
+# Font names that indicate math/typeset-symbol spans. CMR is deliberately
+# absent: it is also the body font of LaTeX documents, so it can't be used
+# as a math signal on its own.
+_MATH_FONTS = (
+    "CMSY", "CMMI", "CMEX", "CMMI", "MSBM", "Symbol",
+    "Cambria Math", "STIX", "Mathematica", "Euclid",
+)
+
+# Blocks below this letter ratio are symbol/digit soup, not prose.
+_MIN_BLOCK_LETTER_RATIO = 0.5
+# Figure-label blocks: at most this many alphabetic words.
+_LABEL_MAX_WORDS = 15
+# Fraction of words that must look label-like (capitalized/acronym) for a
+# short unpunctuated block to count as a caption/heading rather than prose.
+_LABEL_WORD_RATIO = 0.8
+
+
+def _block_letter_ratio(text: str) -> float:
+    chars = [c for c in text if not c.isspace()]
+    if not chars:
+        return 0.0
+    return sum(c.isalpha() for c in chars) / len(chars)
+
+
+def _is_label_block(text: str) -> bool:
+    """Short, unpunctuated, mostly Title Case/ALL CAPS — a caption, figure
+    label or heading, not a sentence. Requires >=3 words so single-word
+    section headings ("References", "Abstract") survive for downstream
+    structure detection."""
+    words = re.findall(r"[A-Za-z]+", text)
+    if len(words) < 3 or len(words) > _LABEL_MAX_WORDS:
+        return False
+    if re.search(r"[.!?]", text):
+        return False
+    label_like = sum(
+        1 for w in words if w.isupper() or w[:1].isupper()
+    )
+    return label_like / len(words) >= _LABEL_WORD_RATIO
+
+
+def _fitz_blocks(page) -> list[dict]:
+    """Return prose blocks for a page as {rect, text, math_frac} dicts.
+
+    Uses get_text("dict") so span font names are available for math-font
+    detection. Falls back to plain get_text("blocks") (no font info) if the
+    dict call fails.
+    """
+    blocks: list[dict] = []
+    try:
+        data = page.get_text("dict")
+    except Exception:
+        data = None
+
+    if data:
+        for b in data.get("blocks", []):
+            if b.get("type") != 0:  # text blocks only (1 = image)
+                continue
+            lines: list[str] = []
+            total_chars = 0
+            math_chars = 0
+            for line in b.get("lines", []):
+                spans = line.get("spans", [])
+                line_text = "".join(s.get("text", "") for s in spans)
+                if line_text.strip():
+                    lines.append(line_text)
+                for s in spans:
+                    t = s.get("text", "")
+                    total_chars += len(t)
+                    font = (s.get("font") or "").lower()
+                    if any(m.lower() in font for m in _MATH_FONTS):
+                        math_chars += len(t)
+            if not lines:
+                continue
+            blocks.append(
+                {
+                    "rect": fitz.Rect(b["bbox"]),
+                    "text": "\n".join(lines),
+                    "math_frac": math_chars / total_chars if total_chars else 0.0,
+                }
+            )
+        return blocks
+
+    # fallback: plain blocks, no font info
+    for x0, y0, x1, y1, text, *_ in page.get_text("blocks"):
+        if text.strip():
+            blocks.append(
+                {
+                    "rect": fitz.Rect(x0, y0, x1, y1),
+                    "text": text,
+                    "math_frac": 0.0,
+                }
+            )
+    return blocks
+
+
+_PAGE_NUM_CHARS_RE = re.compile(r"[\divxlcdm\-–—./\s]+", re.I)
+
+
+def _looks_like_page_number(text: str) -> bool:
+    """Short digit/roman-numeral line — kept so cleanup can count/remove it
+    as a page number rather than being dropped as non-prose here."""
+    s = text.strip()
+    return (
+        bool(s)
+        and len(s) <= 12
+        and bool(re.search(r"\d", s))
+        and bool(_PAGE_NUM_CHARS_RE.fullmatch(s))
+    )
+
+
+def _is_prose_block(block: dict) -> bool:
+    """Filter non-prose blocks: math fonts, symbol soup, U+FFFD, labels."""
+    text = block["text"]
+    if "\ufffd" in text:
+        return False
+    if _looks_like_page_number(text):
+        return True
+    if _block_letter_ratio(text) < _MIN_BLOCK_LETTER_RATIO:
+        return False
+    if block.get("math_frac", 0.0) >= 0.5:
+        return False
+    if _is_label_block(text):
+        return False
+    return True
+
 
 def _fitz_page_text(page) -> str:
     """Extract page text in reading order, handling two-column layouts.
 
+    Non-prose blocks (math, figure labels, symbol soup) are dropped first.
     Blocks wider than ~55% of the page (headers, footers, spanning
     sections) are emitted first in vertical order; remaining blocks are
     split into left/right columns by x-center when a clean gutter exists.
+    Blocks are separated by blank lines so downstream sentence splitting
+    treats every block boundary as a hard break.
     """
-    blocks = [b for b in page.get_text("blocks") if b[4].strip()]
+    blocks = [b for b in _fitz_blocks(page) if _is_prose_block(b)]
     if not blocks:
         return ""
 
     page_w = page.rect.width
-    wide = [b for b in blocks if (b[2] - b[0]) > page_w * _WIDE_BLOCK_RATIO]
-    narrow = [b for b in blocks if (b[2] - b[0]) <= page_w * _WIDE_BLOCK_RATIO]
+    wide = [b for b in blocks if (b["rect"].x1 - b["rect"].x0) > page_w * _WIDE_BLOCK_RATIO]
+    narrow = [b for b in blocks if (b["rect"].x1 - b["rect"].x0) <= page_w * _WIDE_BLOCK_RATIO]
+
+    def _key(b):
+        return (b["rect"].y0, b["rect"].x0)
 
     parts: list[str] = []
     if wide:
-        parts += [b[4].strip() for b in sorted(wide, key=lambda b: (b[1], b[0]))]
+        parts += [b["text"].strip() for b in sorted(wide, key=_key)]
 
     if len(narrow) >= 4:
         mid = page_w / 2
-        left = [b for b in narrow if (b[0] + b[2]) / 2 < mid]
-        right = [b for b in narrow if (b[0] + b[2]) / 2 >= mid]
+        left = [b for b in narrow if (b["rect"].x0 + b["rect"].x1) / 2 < mid]
+        right = [b for b in narrow if (b["rect"].x0 + b["rect"].x1) / 2 >= mid]
         # clean gutter: nothing from the left column reaches into the right
         if (
             left and right
-            and max(b[2] for b in left) < min(b[0] for b in right) - _COLUMN_MARGIN_PT
+            and max(b["rect"].x1 for b in left) < min(b["rect"].x0 for b in right) - _COLUMN_MARGIN_PT
         ):
-            parts += [
-                b[4].strip()
-                for b in sorted(left, key=lambda b: (b[1], b[0]))
-            ]
-            parts += [
-                b[4].strip()
-                for b in sorted(right, key=lambda b: (b[1], b[0]))
-            ]
-            return "\n".join(parts)
+            parts += [b["text"].strip() for b in sorted(left, key=_key)]
+            parts += [b["text"].strip() for b in sorted(right, key=_key)]
+            return "\n\n".join(p for p in parts if p)
 
     # single column (or ambiguous): sort blocks top-to-bottom, left-to-right
-    parts += [b[4].strip() for b in sorted(narrow, key=lambda b: (b[1], b[0]))]
-    return "\n".join(parts)
+    parts += [b["text"].strip() for b in sorted(narrow, key=_key)]
+    return "\n\n".join(p for p in parts if p)
 
 
 _TESSERACT_CANDIDATES = [

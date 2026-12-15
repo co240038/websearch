@@ -21,8 +21,13 @@ from ..text.summarizer import summarize
 from ..text.text_utils import (
     content_words,
     dedup_by_similarity,
+    is_prose_text,
+    is_reference_entry,
+    is_title_case_heading,
     split_sentences,
+    strip_replacement_chars,
     term_weights,
+    truncate_at_references,
 )
 from ..text.tokenizer import STOPWORDS, TOKEN_RE
 
@@ -33,11 +38,35 @@ MAX_BULLET_CHARS = 400  # hard backstop; word cap is the real limit
 # Clause boundaries preferred when trimming long bullets.
 _CLAUSE_BOUNDARIES = ("; ", ": ", " which ", " that ", ", ")
 
-# Academic noise stripped from bullets (verbatim claims stay intact).
+# Connectors that must never end a bullet — they dangle when the citation
+# or clause they introduced was removed.
+_DANGLING_END_RE = re.compile(
+    r"(?:\s+(?:such\s+as|and|or|including|as\s+in|etc\.?|see|vs?\.?|via|"
+    r"per|like|namely|e\.g\.?|i\.e\.?))*\s*[,;:.!?…]*\s*$",
+    re.I,
+)
+# "such as and ..." / "including or ..." left mid-sentence by citation cuts.
+_DANGLING_MID_RE = re.compile(
+    r"\b(?:such\s+as|including|as\s+in)\s*(?=(?:and|or|but|[.,;:!?]|$))",
+    re.I,
+)
+
+# Citation patterns: bracketed lists/ranges, parenthesized author-year
+# groups (including semicolon-separated multi-citations), inline
+# "Name et al. in 2020", and figure/table/equation references.
+_CITE_NAME = r"[A-Z][\w\-'.]+(?:\s+(?:et\s+al\.?|and\s+[A-Z][\w\-'.]+|[A-Z][\w\-'.]+))*"
+# Inline "Name et al. 2020" requires a real surname (not a bare initial
+# like "A."), so bibliography entries aren't partially eaten.
+_CITE_NAME_INLINE = (
+    r"[A-Z](?:[a-z]|['’][A-Za-z])[\w\-'.]*"
+    r"(?:\s+[A-Z][\w\-'.]+)*"
+)
 _CITATION_RE = re.compile(
-    r"\s*(?:\[\d+(?:[,\-\s]\d+)*\]"
-    r"|\(\s*[A-Z][\w\-'.]+(?:\s+et\s+al\.?)?,?\s*\d{4}[a-z]?\s*\)"
-    r"|\b[A-Z][\w\-'.]+\s+et\s+al\.?(?:\s*,?\s*(?:in\s+)?\d{4}[a-z]?)?"
+    r"\s*(?:"
+    r"\[\d+(?:\s*[,;\-–]\s*\d+)*\]"
+    r"|\(\s*" + _CITE_NAME + r",?\s*(?:in\s+)?\d{4}[a-z]?"
+    r"(?:\s*;\s*" + _CITE_NAME + r",?\s*(?:in\s+)?\d{4}[a-z]?)*\s*\)"
+    r"|\b" + _CITE_NAME_INLINE + r"\s+et\s+al\.?,?\s+(?:in\s+)?\d{4}[a-z]?\b"
     r"|\b(?:Figure|Fig\.?|Table|Equation|Eq\.)\s*\d+[a-zA-Z]?\b)"
 )
 _LEADING_FILLER_RE = re.compile(
@@ -46,6 +75,9 @@ _LEADING_FILLER_RE = re.compile(
     re.I,
 )
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.I)
+_BARE_HEADING_RE = re.compile(
+    r"^\s*(?:Figure|Fig\.?|Table|Equation|Eq\.?)\s*\d", re.I
+)
 
 
 @dataclass
@@ -53,6 +85,7 @@ class AnalysisResult:
     key_points: list[str] = field(default_factory=list)
     summary: str = ""
     formatted: str = ""
+    references_dropped: int = 0
 
     def render(self) -> str:
         summary = self.summary
@@ -65,13 +98,38 @@ class AnalysisResult:
         return self.formatted
 
 
+def _clean_after_citations(s: str) -> str:
+    """Repair punctuation/connectors left behind by citation removal."""
+    prev = None
+    while prev != s:
+        prev = s
+        s = _DANGLING_MID_RE.sub("", s)
+        s = re.sub(r"\(\s*\)", "", s)  # emptied by citation removal
+        s = re.sub(r"\s{2,}", " ", s)
+        s = re.sub(r"\s+([,.;:!?])", r"\1", s)
+        s = re.sub(r"([,;:])\1+", r"\1", s)
+        s = s.strip(" ,;:")
+    return s
+
+
+def _strip_dangling_end(s: str) -> str:
+    """Remove trailing connectors ("such as", "and", ...) left by trims."""
+    prev = None
+    while prev != s:
+        prev = s
+        s = _DANGLING_END_RE.sub("", s)
+        s = re.sub(r"\s+([,.;:!?])", r"\1", s)
+        s = s.strip(" ,;:")
+    return s
+
+
 def _strip_noise(sentence: str) -> str:
     """Remove citation markers, figure/table refs, leading filler —
     the remaining text is still verbatim source."""
-    s = _LEADING_FILLER_RE.sub("", sentence.strip())
+    s = strip_replacement_chars(sentence.strip())
+    s = _LEADING_FILLER_RE.sub("", s)
     s = _CITATION_RE.sub("", s)
-    s = re.sub(r"\s{2,}", " ", s).strip(" ,;:")
-    return s
+    return _clean_after_citations(s)
 
 
 def _mostly_noise(sentence: str) -> bool:
@@ -121,7 +179,7 @@ def _trim_bullet(sentence: str) -> str:
 
 def _finish(s: str) -> str:
     """Capitalize first letter; ensure the bullet ends cleanly."""
-    s = s.strip()
+    s = _strip_dangling_end(s.strip())
     if s and s[0].islower():
         s = s[0].upper() + s[1:]
     if s and s[-1] not in ".!?…":
@@ -149,6 +207,17 @@ def _score_sentences(sentences: list[str]) -> list[tuple[float, int, str]]:
     return scored
 
 
+def _is_bare_heading(sentence: str) -> bool:
+    """True for figure/table captions and other non-sentence fragments."""
+    s = sentence.strip()
+    if _BARE_HEADING_RE.match(s):
+        return True
+    words = re.findall(r"[A-Za-z]+", s)
+    if len(words) < MIN_SENTENCE_WORDS and not s.endswith((".", "!", "?")):
+        return True
+    return is_title_case_heading(s)
+
+
 def extract_key_points(
     text: str,
     max_points: int = 7,
@@ -158,14 +227,28 @@ def extract_key_points(
     sentences = split_sentences(text)
     candidates = []
     for s in sentences:
+        # check the raw sentence too: citation stripping can remove the
+        # "Figure 2" part of a caption and leave a prose-looking fragment
+        if _BARE_HEADING_RE.match(s.strip()) or is_title_case_heading(s):
+            continue
         cleaned = _strip_noise(s)
-        if len(cleaned.split()) >= min_words and not _mostly_noise(cleaned):
-            candidates.append(cleaned)
+        if len(cleaned.split()) < min_words:
+            continue
+        if not is_prose_text(cleaned):
+            continue
+        if is_reference_entry(cleaned):
+            continue
+        if _is_bare_heading(cleaned):
+            continue
+        if _mostly_noise(cleaned):
+            continue
+        candidates.append(cleaned)
     if not candidates:
         # fall back to raw sentences if everything is short/noisy
         candidates = [
             _strip_noise(s) or s
             for s in sentences
+            if is_prose_text(s) and not is_reference_entry(s)
         ][:max_points] or [text.strip()[:MAX_BULLET_CHARS]]
 
     scored = _score_sentences(candidates)
@@ -174,13 +257,26 @@ def extract_key_points(
     # dedup near-duplicates in score order, then present in document order
     unique = dedup_by_similarity(scored, lambda t: content_words(t[2]))
     chosen = sorted(unique[:max_points], key=lambda x: x[1])
-    return [_trim_bullet(s) for _, _, s in chosen]
+    bullets = []
+    for _, _, s in chosen:
+        bullet = _trim_bullet(s)
+        if bullet:
+            bullets.append(bullet)
+    return bullets
+
+
+def _strip_citations_text(text: str) -> str:
+    """Remove citation markers from a whole text block (summary input)."""
+    return _clean_after_citations(_CITATION_RE.sub("", text))
 
 
 def analyze_text(text: str, max_points: int = 7) -> AnalysisResult:
     """Full text -> key points + whole-document summary + formatted output."""
-    result = AnalysisResult()
-    result.key_points = extract_key_points(text, max_points=max_points)
-    result.summary = summarize(text, n_sentences=3, max_words=80)
+    body, dropped = truncate_at_references(text)
+    result = AnalysisResult(references_dropped=dropped)
+    result.key_points = extract_key_points(body, max_points=max_points)
+    result.summary = summarize(
+        _strip_citations_text(body), n_sentences=3, max_words=80
+    )
     result.render()
     return result

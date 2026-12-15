@@ -19,6 +19,10 @@ from __future__ import annotations
 from ..text.text_utils import (
     content_words,
     dedup_by_similarity,
+    is_caption_start,
+    is_prose_text,
+    is_reference_entry,
+    is_title_case_heading,
     split_sentences,
     term_weights,
 )
@@ -51,7 +55,14 @@ def summarize(
     max_words: int = 80,
 ) -> str:
     """Return an extractive summary of `text`."""
-    sentences = split_sentences(text)
+    sentences = [
+        s
+        for s in split_sentences(text)
+        if is_prose_text(s)
+        and not is_reference_entry(s)
+        and not is_caption_start(s)
+        and not is_title_case_heading(s)
+    ]
     if not sentences:
         return ""
     if len(sentences) <= n_sentences:

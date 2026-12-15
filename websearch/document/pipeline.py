@@ -57,4 +57,10 @@ def analyze_pdf(
     analysis.key_points = result.key_points
     analysis.summary = result.summary
     analysis.formatted = result.formatted
+    analysis.references_dropped = result.references_dropped
+    if result.references_dropped:
+        analysis.warnings.append(
+            "References/bibliography section detected — excluded from "
+            "key points and summary."
+        )
     return analysis

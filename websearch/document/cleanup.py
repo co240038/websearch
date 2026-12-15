@@ -18,6 +18,13 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 
+from ..text.text_utils import (
+    has_formula_shape,
+    has_math_run,
+    letter_ratio,
+    strip_replacement_chars,
+)
+
 HEADER_FOOTER_RATIO = 0.5
 EDGE_LINES = 3  # top/bottom N lines considered "edge" positions
 
@@ -46,6 +53,38 @@ _SMART_PUNCT = str.maketrans(
 
 # Lines longer than this are body text, never header/footer candidates.
 _MAX_EDGE_LINE_CHARS = 100
+
+# Line-level prose gate (mainly for the pypdf path, which has no font info):
+# drop lines that are symbol soup, math fragments, or replacement chars.
+_MIN_LINE_LETTER_RATIO = 0.5
+
+
+def _is_noise_line(line: str) -> bool:
+    s = strip_replacement_chars(line.strip())
+    if not s:
+        return False
+    if "\ufffd" in line:
+        return True
+    # Keep short bracketed lines ending in sentence punctuation — they are
+    # citation markers whose period is a real sentence boundary.
+    if (
+        len(s) <= 80
+        and ("[" in s or "(" in s)
+        and s.endswith((".", "!", "?"))
+    ):
+        return False
+    if letter_ratio(s) < _MIN_LINE_LETTER_RATIO:
+        return True
+    if has_math_run(s) or has_formula_shape(s):
+        return True
+    return False
+
+
+# Leading bullet glyphs and stray math symbols extracted from list markers
+# ("• The encoder..." often arrives as "∈ The encoder...").
+_LEADING_SYMBOLS_RE = re.compile(
+    r"^[\s•·∗●○▪‣⁃∈∉∑∫√∂≈≠≤≥±×÷∩∪⊂⊃∅→←↔⇒⇔∝∞∧∨¬−\-–—]+\s+"
+)
 
 
 def _normalize(text: str) -> str:
@@ -161,6 +200,8 @@ def clean_pages(page_texts: list[str]) -> CleanupResult:
         for line in lines:
             stripped = line.strip()
             if not stripped:
+                # preserve blank lines: they are paragraph/block boundaries
+                kept.append("")
                 continue
             key = _norm_key(stripped)
             if key and key in edge_keys and key in repeated:
@@ -168,6 +209,11 @@ def clean_pages(page_texts: list[str]) -> CleanupResult:
                 continue
             if _is_page_number(stripped):
                 result.page_numbers_removed += 1
+                continue
+            if _is_noise_line(stripped):
+                continue
+            stripped = _LEADING_SYMBOLS_RE.sub("", stripped).strip()
+            if not stripped:
                 continue
             kept.append(stripped)
         cleaned_pages.append(_join_wrapped_lines("\n".join(kept)))
