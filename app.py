@@ -25,6 +25,33 @@ uploaded = st.file_uploader(
 if uploaded is None:
     st.stop()
 
+with st.expander("About this tool — limitations", expanded=False):
+    st.markdown(
+        """
+**What it does**
+- Extracts the text layer of your PDF and picks the most important
+  sentences as bullets, followed by an extractive summary.
+
+**Limitations**
+- **Scanned PDFs:** pages that are only images need OCR (Tesseract).
+  If it isn't installed, those pages are reported as unreadable —
+  accuracy on OCR'd pages is lower than on real text.
+- **Bullets are verbatim sentences**, not paraphrases. They can be
+  long or choppy on dense academic text, and are capped at ~25 words.
+- **Complex layouts:** documents with 3+ columns, sidebars, text boxes,
+  or heavy use of text boxes may extract out of order.
+- **Math & formulas:** equations often extract as garbled fragments;
+  most are filtered out, but some noise can remain.
+- **Tables** are detected and excluded from bullets/summary, then shown
+  separately — their cell contents are never summarized.
+- **Headers/footers:** repeated lines at page edges are stripped
+  heuristically; unusual boilerplate may occasionally be removed or kept.
+- **References/bibliography** sections are detected and excluded.
+- Very short documents may produce few or no bullets.
+- For best results use digitally-born PDFs (Word/LaTeX exports), not scans.
+"""
+    )
+
 max_points = st.slider(
     "Maximum key points",
     min_value=3,
