@@ -1,0 +1,2 @@
+pypdf>=4.0
+streamlit>=1.40
