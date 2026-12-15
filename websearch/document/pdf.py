@@ -22,6 +22,8 @@ from dataclasses import dataclass, field
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 
+from .tables import TableData, detect_table_lines
+
 try:
     import pymupdf as fitz  # PyMuPDF >= 1.24
 except ImportError:  # pragma: no cover - depends on optional install
@@ -50,6 +52,7 @@ class PdfExtraction:
     ocr_pages: list[int] = field(default_factory=list)  # 1-based
     extractor: str = "pypdf"
     warnings: list[str] = field(default_factory=list)
+    tables: list[TableData] = field(default_factory=list)
 
     @property
     def has_text(self) -> bool:
@@ -191,17 +194,36 @@ def _is_prose_block(block: dict) -> bool:
     return True
 
 
-def _fitz_page_text(page) -> str:
+def _block_in_tables(rect, table_rects: list) -> bool:
+    """True if a text block is mostly covered by a table bounding box."""
+    if not table_rects:
+        return False
+    area = rect.get_area()
+    if area <= 0:
+        return False
+    for tr in table_rects:
+        inter = rect & tr
+        if not inter.is_empty and inter.get_area() >= 0.3 * area:
+            return True
+    return False
+
+
+def _fitz_page_text(page, table_rects: list | None = None) -> str:
     """Extract page text in reading order, handling two-column layouts.
 
-    Non-prose blocks (math, figure labels, symbol soup) are dropped first.
-    Blocks wider than ~55% of the page (headers, footers, spanning
-    sections) are emitted first in vertical order; remaining blocks are
-    split into left/right columns by x-center when a clean gutter exists.
-    Blocks are separated by blank lines so downstream sentence splitting
-    treats every block boundary as a hard break.
+    Non-prose blocks (math, figure labels, symbol soup) and blocks inside
+    detected table regions are dropped first. Remaining wide blocks
+    (headers, footers, spanning sections) are emitted first in vertical
+    order; the rest are split into left/right columns by x-center when a
+    clean gutter exists. Blocks are separated by blank lines so downstream
+    sentence splitting treats every block boundary as a hard break.
     """
-    blocks = [b for b in _fitz_blocks(page) if _is_prose_block(b)]
+    blocks = [
+        b
+        for b in _fitz_blocks(page)
+        if _is_prose_block(b)
+        and not _block_in_tables(b["rect"], table_rects or [])
+    ]
     if not blocks:
         return ""
 
@@ -232,6 +254,36 @@ def _fitz_page_text(page) -> str:
     # single column (or ambiguous): sort blocks top-to-bottom, left-to-right
     parts += [b["text"].strip() for b in sorted(narrow, key=_key)]
     return "\n\n".join(p for p in parts if p)
+
+
+def _fitz_page_tables(page, page_no: int) -> tuple[list[TableData], list | None]:
+    """Detect tables via page.find_tables().
+
+    Returns (tables, rects). rects is None when find_tables is unavailable
+    or fails — callers then fall back to the line heuristic.
+    """
+    if not hasattr(page, "find_tables"):
+        return [], None
+    try:
+        finder = page.find_tables()
+    except Exception:
+        return [], None
+    tables: list[TableData] = []
+    rects = []
+    for t in finder.tables:
+        try:
+            raw_rows = t.extract()
+        except Exception:
+            continue
+        rows = [
+            [(c or "").strip() for c in r]
+            for r in raw_rows
+        ]
+        rows = [r for r in rows if any(c for c in r)]
+        if rows:
+            tables.append(TableData(page=page_no, rows=rows, source="pymupdf"))
+            rects.append(fitz.Rect(t.bbox))
+    return tables, rects
 
 
 _TESSERACT_CANDIDATES = [
@@ -311,9 +363,18 @@ def _extract_with_fitz(data: bytes) -> PdfExtraction | None:
     warnings: list[str] = []
     ocr_warned: set[str] = set()  # dedupe repeated OCR warnings
     ocr_attempted = False
+    all_tables: list[TableData] = []
 
     for i, page in enumerate(doc, start=1):
-        text = _fitz_page_text(page)
+        page_tables, table_rects = _fitz_page_tables(page, i)
+        all_tables.extend(page_tables)
+        text = _fitz_page_text(page, table_rects)
+        if not page_tables:
+            # find_tables unavailable or found nothing: fall back to the
+            # line heuristic on the assembled page text
+            kept_lines, heur_tables = detect_table_lines(text.split("\n"), i)
+            all_tables.extend(heur_tables)
+            text = "\n".join(kept_lines)
         if not _page_has_text(text):
             ocr_attempted = True
             ocr_text, ocr_err = _ocr_page(page)
@@ -381,6 +442,7 @@ def _extract_with_fitz(data: bytes) -> PdfExtraction | None:
         ocr_pages=ocr_pages,
         extractor="pymupdf",
         warnings=warnings,
+        tables=all_tables,
     )
 
 
@@ -410,13 +472,16 @@ def _extract_with_pypdf(data: bytes) -> PdfExtraction:
 
     page_texts: list[str] = []
     warnings: list[str] = []
+    all_tables: list[TableData] = []
     for i, page in enumerate(reader.pages, start=1):
         try:
             raw = page.extract_text() or ""
         except Exception as e:
             warnings.append(f"Page {i}: text extraction failed ({e})")
             raw = ""
-        page_texts.append(raw)
+        kept_lines, page_tables = detect_table_lines(raw.split("\n"), i)
+        all_tables.extend(page_tables)
+        page_texts.append("\n".join(kept_lines))
 
     with_text = [i for i, t in enumerate(page_texts, 1) if _page_has_text(t)]
     without = [i for i in range(1, page_count + 1) if i not in with_text]
@@ -450,6 +515,7 @@ def _extract_with_pypdf(data: bytes) -> PdfExtraction:
         pages_without_text=without,
         extractor="pypdf",
         warnings=warnings,
+        tables=all_tables,
     )
 
 

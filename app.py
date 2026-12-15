@@ -53,6 +53,15 @@ if st.button("Analyze", type="primary", icon=":material/search:"):
     for warning in result.warnings:
         st.warning(warning)
 
+    if result.tables:
+        with st.expander(f"Tables found ({len(result.tables)})"):
+            for t in result.tables:
+                st.caption(
+                    f"Page {t.page} — {t.n_rows} rows × {t.n_cols} columns "
+                    f"({t.source})"
+                )
+                st.table(t.rows)
+
     st.divider()
     st.markdown(result.formatted)
 

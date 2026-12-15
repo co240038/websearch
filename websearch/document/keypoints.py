@@ -112,12 +112,28 @@ def _clean_after_citations(s: str) -> str:
     return s
 
 
+# Articles/prepositions that must never end a trimmed bullet either.
+_TRAILING_STOP_RE = re.compile(
+    r"\s+(?:"
+    + "|".join(
+        sorted(
+            (w for w in STOPWORDS if w.isalpha() and len(w) > 1),
+            key=len,
+            reverse=True,
+        )
+    )
+    + r")\b[,;:.!?…]*\s*$",
+    re.I,
+)
+
+
 def _strip_dangling_end(s: str) -> str:
     """Remove trailing connectors ("such as", "and", ...) left by trims."""
     prev = None
     while prev != s:
         prev = s
         s = _DANGLING_END_RE.sub("", s)
+        s = _TRAILING_STOP_RE.sub("", s)
         s = re.sub(r"\s+([,.;:!?])", r"\1", s)
         s = s.strip(" ,;:")
     return s
